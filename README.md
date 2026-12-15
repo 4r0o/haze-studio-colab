@@ -1,6 +1,6 @@
 # Haze Upscaler for Colab
 
-The notebook and worker for Upscaler on [tikhaze.com/gpu](https://tikhaze.com/gpu): Boost, Crisp, Glide, Lift and Echo,
+The notebook and worker for Upscaler on [tikhaze.com/upscaler](https://tikhaze.com/upscaler): Boost, Crisp and Glide,
 running on your own free Google Colab GPU. Your files go from your browser to your Colab session through a private
 Cloudflare tunnel; Haze's servers never see them.
 
@@ -10,6 +10,12 @@ Cloudflare tunnel; Haze's servers never see them.
 2. Runtime, Change runtime type, pick **T4 GPU**.
 3. Press the play button on the cell.
 4. Click **Connect to Haze** when it appears, and keep the Colab tab open while you work.
+
+## Model choices and previews
+
+Under Settings, choose **Import ONNX models** to send supported weights to your Colab runtime. Use only files you have permission to use. The worker verifies the file hashes. No private model files are distributed here. Imported models replace the corresponding choices for that runtime. The original options remain available for stages without an imported model.
+
+Choose **Auto** to analyze a sample or set cleanup manually. **Preview first 2 seconds** renders a silent sample you can compare with your original before running the full video. Keep your tab open while the worker prepares the GPU on first use.
 
 ## Safety
 
@@ -21,5 +27,5 @@ Cloudflare tunnel; Haze's servers never see them.
 
 - `HazeUpscaler.ipynb`: the notebook (one text cell, one code cell).
 - `bootstrap.py`: checks for a GPU, installs the bundle, starts the worker and the tunnel.
-- `dist/`: the worker bundle (`haze-studio-<version>.zip`) and `latest.json`, which says where to download it.
+- `dist/`: the worker bundle (`haze-upscaler-<version>.zip`) and `latest.json`, which says where to download it.
 - `LICENSES.md`: licences of the models and libraries the worker uses.
