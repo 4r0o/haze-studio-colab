@@ -1,6 +1,6 @@
 # Models in Haze Upscaler
 
-The separate [Haze Upscaler ONNX library](https://github.com/Just-Haze/haze-studio-colab/releases/tag/upscaler-models-v1) contains Topaz model variants supplied under owner-confirmed distribution permission. They remain proprietary. The open-source licenses below do not apply to those files. See `haze_studio/nets/session_models.json` for the exact files and checksums.
+The separate Haze Upscaler ONNX library contains Topaz model variants supplied under owner-confirmed distribution permission. They remain proprietary. Since worker 3.4.0 the files are no longer in a public release: they are kept encrypted in Haze's private storage, and a signed-in member's own worker receives short-lived access for the family in use and decrypts it in memory only (see README, Protected model library). The open-source licenses below do not apply to those files. See `haze_studio/nets/session_models.json` for the exact files and checksums.
 
 Every model in the following table is used unchanged and downloaded from the publisher's own release page. Each file's SHA-256 is pinned in `haze_studio/models.json` and checked before the file is used. Only licences that allow commercial use are accepted (MIT, BSD-3-Clause, Apache-2.0).
 

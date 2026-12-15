@@ -13,7 +13,7 @@ Cloudflare tunnel; Haze's servers never see them.
 
 ## Model choices and previews
 
-Under Settings, pick an enhancement model in Crisp or Boost, or a motion model in Glide or Boost with a frame-rate change. Choose Standard to return to the built-in options. The worker downloads the selected variant automatically, verifies the size and SHA-256, and caches it for this runtime. A new runtime downloads what it needs again. No manual model uploads are required.
+Under Settings, pick an enhancement model in Crisp or Boost, or a motion model in Glide or Boost with a frame-rate change. Choose Standard to return to the built-in options. Model choices need you to be signed in on tikhaze.com; Standard does not. The worker downloads the selected variant automatically as an encrypted file, opens it in memory only and verifies its SHA-256. A new runtime downloads what it needs again. No manual model uploads are required.
 
 Choose **Auto** to analyze a sample or set cleanup manually. **Preview first 2 seconds** renders a silent sample you can compare with your original before running the full video. Keep your tab open while the worker prepares the GPU on first use.
 
