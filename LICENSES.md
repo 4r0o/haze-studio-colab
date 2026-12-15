@@ -9,6 +9,7 @@ Every model below is used unchanged and downloaded from the publisher's own rele
 | `esrgan-general-wdn-x4v3` | Real-ESRGAN general x4v3 (with denoise) | github.com/xinntao/Real-ESRGAN v0.2.5.0 | BSD-3-Clause |
 | `esrgan-anime` | Real-ESRGAN anime video v3 (realesr-animevideov3) | github.com/xinntao/Real-ESRGAN v0.2.5.0 | BSD-3-Clause |
 | `esrgan-anime-x2` | Real-ESRGAN anime video x2 (RealESRGANv2-animevideo-xsx2, native x2 compact) | github.com/xinntao/Real-ESRGAN v0.2.3.0 | BSD-3-Clause |
+| `esrgan-anime6b` | Real-ESRGAN x4plus anime 6B (RealESRGAN_x4plus_anime_6B, RRDB with 6 blocks), Copyright (c) 2021 Xintao Wang | github.com/xinntao/Real-ESRGAN v0.2.2.4 | BSD-3-Clause |
 | `esrgan-x2plus` | Real-ESRGAN x2plus, Copyright (c) 2021 Xintao Wang | github.com/xinntao/Real-ESRGAN v0.2.1 | BSD-3-Clause |
 | `fbcnn-color` | FBCNN (colour), Jiaxi Jiang, Kai Zhang, Radu Timofte | github.com/jiaxi-jiang/FBCNN v1.0 | Apache-2.0 |
 | `nafnet-reds` | NAFNet-REDS-width64, Copyright (c) 2022 megvii-model (BasicSR parts Copyright 2018-2020 BasicSR Authors, Apache-2.0); trained on REDS (CC BY 4.0) | github.com/megvii-research/NAFNet (weights from the authors' Google Drive link) | MIT |
@@ -30,6 +31,8 @@ Weights are published by their authors in these places: GitHub Releases for Real
 
 GFPGAN is Apache-2.0 (code and the v1.3.0 release weights, per its LICENSE file and README). Its training data (FFHQ) has its own terms, which apply to the dataset, not to the weights.
 
-Considered and not added: SPAN (Apache-2.0 code, but the authors publish weights only on Google Drive for benchmark use), `RealESRGAN_x4plus_anime_6B` (BSD-3-Clause, from Real-ESRGAN v0.2.2.4; not pinned yet), and community models from openmodeldb.info (licences vary and many are non-commercial).
+**Derived, not downloaded:** the All-round and Faces looks use `general-x2` when a clip needs at most 2x. It is `esrgan-general-x4v3` (and, for Reduce noise, the blend with `esrgan-general-wdn-x4v3`) with its last convolution's 16 output channels per colour averaged in groups of four (`haze_studio/nets/fold.py`). It is a rearrangement of the same BSD-3-Clause weights with no training and no other model; it equals the x4 output averaged over 2x2 blocks. Its TensorRT engine, when one is built, is keyed `esrgan-general-x2d`, never as the x4 net.
 
-Never used: CodeFormer, GIMM-VFI, 4x-UltraSharp, Upscale-A-Video, FlashVSR (non-commercial or unclear terms).
+Considered and not added: SPAN (Apache-2.0 code, but the authors publish weights only on Google Drive for benchmark use), RealBasicVSR (code is Apache-2.0, but neither the author's repository nor OpenMMLab's mmagic states a licence for the pretrained weights, the author's links are Dropbox, Google Drive and OneDrive, and the checkpoint carries SPyNet flow weights and was trained on REDS, so its terms cannot be confirmed from the official files; left out), and community models from openmodeldb.info (licences vary and many are non-commercial).
+
+Never used: CodeFormer, GIMM-VFI, 4x-UltraSharp, Upscale-A-Video, FlashVSR (non-commercial or unclear terms), and any proprietary model: the worker has no route to import model files and loads only the pinned weights above.

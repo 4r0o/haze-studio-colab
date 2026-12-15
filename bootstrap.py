@@ -4,14 +4,21 @@ token, opens a Cloudflare quick tunnel and shows one button, Connect to Haze. Th
 name and the token after a '#', which the browser never sends to any server."""
 import hashlib
 import html
+import http.client
 import json
 import os
+import random
 import re
 import secrets
 import shutil
+import signal
+import socket
+import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -30,6 +37,33 @@ CLOUDFLARED_SHA256 = '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff
 NO_GPU = ('No GPU on this session. In Colab pick Runtime → Change runtime type → T4 GPU, '
           'then press play on this cell again.')
 KEEP_OPEN = 'Keep this Colab tab open while you work. Closing it stops your GPU.'
+BIN_PATH = Path('/content/cloudflared')
+LOG_DIR = Path('/content')  # cloudflared-1.log, cloudflared-2.log, ...: one log per attempt
+PID_FILE = Path('/content/haze-pids.json')  # the two children's ids, so a re-run can end what an earlier run left behind
+SETUP_LOG = Path('/content/haze-setup.log')  # what an unexpected failure was, with the token and link blanked
+PROC_ROOT = Path('/proc')
+# Time limits, in seconds. Step 4 (the private link) always ends in a link or an error card within TUNNEL_TOTAL_S, or within
+# BUSY_TOTAL_S once the quick-tunnel service has answered 429 (too many requests), plus up to about 10 s to end the processes.
+TUNNEL_TOTAL_S = 120
+BUSY_TOTAL_S = 180
+BUSY_PAUSES = (5, 8, 12, 15, 20)  # growing pauses (plus up to 2 s of jitter) while the service says no before giving an address
+BUSY_NOTE = 'The link service is busy, trying again'
+# A brand new name must not be looked up through a resolver before it exists: the resolver would remember "no such name" for
+# the zone's negative TTL (60 s). So once the connection registers, trycloudflare.com's own name servers are asked directly
+# (they cache nothing), and only when they say the name exists is the system resolver used. Never a public recursive resolver:
+# it would remember the "no" for other people too.
+AUTH_NS = ('kevin.ns.cloudflare.com', 'marjory.ns.cloudflare.com')
+AUTH_PORT = 53
+AUTH_TIMEOUT_S = 2
+DNS_WINDOW_S = 25  # how long the name may take to appear on the name servers before the try counts as failed
+BLIND_WAIT_S = 8  # when the name servers cannot be asked at all (UDP 53 blocked): wait this long, then look the name up as before
+BINARY_S = 35  # the tunnel program's download, inside TUNNEL_TOTAL_S
+ATTEMPT_S = 25  # one try: waiting for the address and for a registered connection
+CHECK_S = 15  # one try: checking the link end to end
+PROTOCOLS = (None, 'http2', 'http2')  # the default (QUIC) first, then the TCP one, which works where UDP is blocked
+RECONNECTS_MAX = 5  # quick drops in a row; a link that stayed up for RECONNECT_RESET_S starts the count again
+RECONNECT_RESET_S = 600
+REOPEN_EVERY_S = 60  # while the link service cannot be reached, the worker stays and this is how often it is asked again
 SUBDOMAIN = r'[a-z0-9-]+'
 VERSION_RE = re.compile(r'^\d+\.\d+\.\d+$')
 SHA_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -43,10 +77,115 @@ class BootError(Exception):
         self.kind = kind
 
 
-def _get(url: str, headers: dict | None = None) -> bytes:
+_ui: dict = {'card': None, 'screen': None, 'last': 0.0}  # lets slow steps repaint the card (its seconds) once a second
+
+
+def _bind(card, screen) -> None:
+    _ui.update(card=card, screen=screen, last=0.0)
+
+
+def _tick(force: bool = False) -> None:
+    """Repaints the card at most once a second, from the main thread only. Never raises."""
+    card, screen, now = _ui['card'], _ui['screen'], time.monotonic()
+    if card is None or screen is None or threading.current_thread() is not threading.main_thread() or (not force and now - _ui['last'] < 1):
+        return
+    _ui['last'] = now
+    try:
+        screen.update(card)
+    except Exception:
+        pass
+
+
+def _note(text: str | None) -> None:
+    """The short line next to the active step ("Trying again (2 of 3)")."""
+    if _ui['card'] is not None:
+        _ui['card'].note = text
+    _tick(True)
+
+
+def _wait(seconds: float) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        time.sleep(max(0.0, min(1.0, end - time.monotonic())))
+        _tick()
+
+
+NET_ERRORS = (OSError, http.client.HTTPException)  # URLError, HTTPError, timeouts, resets, IncompleteRead
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *a, **k):
+        return None  # a 3xx becomes an HTTPError instead of a second request
+
+
+_NO_REDIRECT = urllib.request.build_opener(_NoRedirect)
+
+
+def _get(url: str, headers: dict | None = None, total: float = 90) -> bytes:
+    """One download with a real deadline: each read waits at most 20 s, the whole thing at most `total`, and a body that ends
+    early is an error (a half-downloaded file never looks finished). A request that carries the token (an Authorization
+    header) never follows a redirect, so the token can only ever reach the address it was meant for; downloads without it do
+    (GitHub redirects)."""
+    end = time.monotonic() + total
     req = urllib.request.Request(url, headers={'User-Agent': 'haze-studio-colab', **(headers or {})})
-    with urllib.request.urlopen(req, timeout=120) as r:
-        return r.read()
+    open_ = _NO_REDIRECT.open if any(k.lower() == 'authorization' for k in (headers or {})) else urllib.request.urlopen
+    with open_(req, timeout=max(1, min(20, total))) as r:
+        want, parts, got = r.headers.get('Content-Length'), [], 0
+        while True:
+            chunk = r.read(1 << 18)
+            if not chunk:
+                break
+            parts.append(chunk)
+            got += len(chunk)
+            _tick()
+            if time.monotonic() > end:
+                raise TimeoutError('download took too long')
+        if want and want.isdigit() and got != int(want):
+            raise http.client.IncompleteRead(b'', int(want) - got)
+        return b''.join(parts)
+
+
+def fetch(url: str, headers: dict | None = None, seconds: float = 75, tries: int = 3) -> bytes:
+    """_get with retries and backoff inside one overall deadline. A failure is a plain BootError, never a raw network error."""
+    end = time.monotonic() + seconds
+    for i in range(tries):
+        left = end - time.monotonic()
+        if left < 2:
+            break
+        try:
+            return _get(url, headers, total=left)
+        except NET_ERRORS:
+            if i < tries - 1:
+                time.sleep(min(1 << i, max(0.0, end - time.monotonic())))
+    raise BootError('The download did not finish. Check your connection and run the cell again.', 'network')
+
+
+def _within(seconds: float, fn, *args, **kw):
+    """Runs fn in a helper thread and gives up after `seconds` (a name lookup can block longer than any socket timeout)."""
+    box: dict = {}
+
+    def run():
+        try:
+            box['v'] = fn(*args, **kw)
+        except BaseException as e:  # handed back to the caller below
+            box['e'] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError('no answer in time')
+    if 'e' in box:
+        raise box['e']
+    return box.get('v')
+
+
+def scrub(text, *secrets_: str) -> str:
+    """Blanks the token, the link and any '#c=' fragment out of a message before it is shown or written anywhere."""
+    text = str(text)
+    for secret in secrets_:
+        if secret:
+            text = text.replace(secret, '[hidden]')
+    return re.sub(r'#c=\S+', '#c=[hidden]', text)
 
 
 def clean_site(site: str) -> str:
@@ -82,7 +221,7 @@ def install(latest_url: str, root: Path, expected_sha256: str, expected_version:
     if not SHA_RE.fullmatch(expected_sha256 or '') or not VERSION_RE.fullmatch(expected_version or ''):
         raise BootError('This notebook is out of date. Open the latest one from tikhaze.com/upscaler.', 'outdated')
     try:
-        meta = json.loads(_get(latest_url))
+        meta = json.loads(fetch(latest_url, seconds=30))
         version, url, sha = meta['version'], meta['url'], meta['sha256']
     except (ValueError, KeyError, TypeError):
         raise BootError('The Haze Upscaler download could not be read. Run the cell again.', 'damaged') from None
@@ -94,18 +233,23 @@ def install(latest_url: str, root: Path, expected_sha256: str, expected_version:
     app = Path(root) / version
     if (app / 'haze_studio' / 'server.py').exists():
         return app
-    data = _get(url)
+    data = fetch(url)
     if hashlib.sha256(data).hexdigest() != expected_sha256:
         raise BootError('The Haze Upscaler download was damaged. Run the cell again.', 'damaged')
     staging = Path(root) / f'.{version}.part'
-    shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True)
     zip_path = staging.with_suffix('.zip')
-    zip_path.write_bytes(data)
-    with zipfile.ZipFile(zip_path) as z:
-        z.extractall(staging)  # zipfile drops absolute paths and '..' parts
-    zip_path.unlink()
-    staging.rename(app)
+    try:
+        shutil.rmtree(staging, ignore_errors=True)
+        staging.mkdir(parents=True)
+        zip_path.write_bytes(data)
+        with zipfile.ZipFile(zip_path) as z:
+            z.extractall(staging)  # zipfile drops absolute paths and '..' parts
+        zip_path.unlink()
+        staging.rename(app)
+    except (zipfile.BadZipFile, OSError):
+        shutil.rmtree(staging, ignore_errors=True)
+        zip_path.unlink(missing_ok=True)
+        raise BootError('The Haze Upscaler download could not be unpacked. Run the cell again.', 'damaged') from None
     return app
 
 
@@ -113,52 +257,373 @@ PROCS: dict = {'worker': None, 'tunnel': None}  # the two child processes, so St
 POLL_S = 5
 
 
-def install_requirements(app: Path) -> None:
-    """The worker's pinned requirements (the same ones for the worker and for the developer bench)."""
+def _save_pids() -> None:
     try:
-        subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', '-r', str(app / 'requirements.txt')], check=True)
-    except (subprocess.CalledProcessError, OSError):
+        PID_FILE.write_text(json.dumps({k: p.pid for k, p in PROCS.items() if isinstance(getattr(p, 'pid', None), int)}))
+    except OSError:
+        pass
+
+
+def _argv(pid: int) -> list[str]:
+    try:
+        return [a.decode(errors='replace') for a in (PROC_ROOT / str(pid) / 'cmdline').read_bytes().split(b'\0') if a]
+    except OSError:
+        return []
+
+
+def _ours(role: str, pid: int) -> bool:
+    """True only when that process id is, right now, the worker or the tunnel program this bootstrap starts."""
+    argv = _argv(pid)
+    if role == 'worker':
+        return 'haze_studio.main' in argv and '--work' in argv
+    return bool(argv) and argv[0] == str(BIN_PATH) and 'tunnel' in argv and '--url' in argv
+
+
+def _send(pid: int, sig) -> None:
+    os.kill(pid, sig)
+
+
+def reap_stale() -> None:
+    """Running the cell again starts this file fresh, so an earlier run's worker (still holding the port, with an old token)
+    or tunnel can be left over (an error that escaped, a restarted kernel). The earlier run wrote their ids to PID_FILE; only
+    an id whose command line still matches ours is ended. Anything else on the port is never touched. Never raises."""
+    try:
+        saved = json.loads(PID_FILE.read_text())
+        PID_FILE.unlink()
+        for role in ('tunnel', 'worker'):
+            pid = saved.get(role) if isinstance(saved, dict) else None
+            if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 and pid != os.getpid() and _ours(role, pid)):
+                continue
+            for sig, grace in ((signal.SIGTERM, 5), (getattr(signal, 'SIGKILL', signal.SIGTERM), 3)):
+                try:
+                    _send(pid, sig)
+                except OSError:
+                    break
+                end = time.monotonic() + grace
+                while _ours(role, pid) and time.monotonic() < end:
+                    time.sleep(0.25)
+                if not _ours(role, pid):
+                    break
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
+def _run(cmd: list[str], seconds: float) -> int:
+    """subprocess.run with a deadline that keeps the card's seconds moving."""
+    p = subprocess.Popen(cmd)
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            return p.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            if time.monotonic() > end:
+                p.kill()
+                raise
+            _tick()
+
+
+def install_requirements(app: Path) -> None:
+    """The worker's pinned requirements (the same ones for the worker and for the developer bench). At most 15 minutes."""
+    try:
+        if _run([sys.executable, '-m', 'pip', 'install', '-q', '-r', str(app / 'requirements.txt')], 900) != 0:
+            raise subprocess.CalledProcessError(1, 'pip')
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError):
         raise BootError('Could not install the parts Haze Upscaler needs. Run the cell again.', 'start') from None
 
 
 def start(app: Path, token: str, port: int = PORT) -> subprocess.Popen:
     install_requirements(app)
-    log = (app / 'server.log').open('ab')
     # The token goes in the environment, not the command line, so it is not listed by `ps`.
     env = {**os.environ, 'HAZE_STUDIO_TOKEN': token}
-    PROCS['worker'] = subprocess.Popen([sys.executable, '-m', 'haze_studio.main', '--port', str(port), '--work', str(WORK)],
-                                       cwd=str(app), stdout=log, stderr=log, env=env)
+    try:
+        log = (app / 'server.log').open('ab')
+        PROCS['worker'] = subprocess.Popen([sys.executable, '-m', 'haze_studio.main', '--port', str(port), '--work', str(WORK)],
+                                           cwd=str(app), stdout=log, stderr=log, env=env)
+    except OSError:
+        raise BootError('Haze Upscaler could not start. Run the cell again.', 'start') from None
+    _save_pids()
     return PROCS['worker']
 
 
 def wait_up(token: str, port: int = PORT, seconds: int = 90) -> None:
-    for _ in range(seconds * 2):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        proc = PROCS.get('worker')
+        if getattr(proc, 'poll', None) and proc.poll() is not None:
+            raise BootError('Haze Upscaler stopped while starting. Run the cell again.', 'start')
         try:
-            _get(f'http://127.0.0.1:{port}/api/status', {'Authorization': f'Bearer {token}'})
+            _get(f'http://127.0.0.1:{port}/api/status', {'Authorization': f'Bearer {token}'}, total=5)
             return
-        except OSError:
-            time.sleep(0.5)
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):  # something else holds the port with a different token
+                raise BootError('An earlier Haze Upscaler is still using this session.', 'port') from None
+        except NET_ERRORS:
+            pass
+        time.sleep(0.5)
+        _tick()
     raise BootError('Haze Upscaler did not start. Run the cell again.', 'start')
 
 
-def tunnel(port: int = PORT) -> str:
-    binary = Path('/content/cloudflared')
-    if not binary.exists():
-        data = _get(CLOUDFLARED_URL)
-        if hashlib.sha256(data).hexdigest() != CLOUDFLARED_SHA256:
-            raise BootError('The tunnel download was damaged. Run the cell again.', 'damaged')
-        binary.write_bytes(data)
-        binary.chmod(0o755)
-    log = Path('/content/cloudflared.log')
-    # Logs go to a file, never a pipe nobody reads (a full pipe stalls cloudflared).
-    PROCS['tunnel'] = subprocess.Popen([str(binary), 'tunnel', '--no-autoupdate', '--url', f'http://127.0.0.1:{port}'],
-                     stdout=log.open('wb'), stderr=subprocess.STDOUT)
-    for _ in range(120):
-        url = tunnel_url(log.read_text(errors='replace')) if log.exists() else None
-        if url:
-            return url
-        time.sleep(0.5)
-    raise BootError('The private link did not start. Run the cell again.', 'link')
+def _sha_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for block in iter(lambda: f.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def ensure_binary(path: Path | None = None, seconds: float = BINARY_S) -> Path:
+    """The pinned cloudflared. A cached copy is trusted only if its hash is right; a download is retried with backoff inside
+    one deadline, hash-checked, and moved into place in one step, so an interrupted run can never leave a half file behind."""
+    path = Path(path or BIN_PATH)
+    try:
+        if path.exists() and _sha_file(path) == CLOUDFLARED_SHA256:
+            return path
+    except OSError:
+        pass
+    end, bad = time.monotonic() + seconds, False
+    for i in range(3):
+        left = end - time.monotonic()
+        if left < 2:
+            break
+        try:
+            data = _get(CLOUDFLARED_URL, None, total=left)
+            bad = hashlib.sha256(data).hexdigest() != CLOUDFLARED_SHA256
+            if not bad:
+                part = path.with_name(path.name + '.part')
+                part.write_bytes(data)
+                part.chmod(0o755)
+                os.replace(part, path)
+                return path
+        except NET_ERRORS:
+            pass
+        time.sleep(min(1 << i, max(0.0, end - time.monotonic())))
+    if bad:
+        raise BootError('The tunnel download was damaged. Run the cell again.', 'damaged')
+    raise BootError('The tunnel download did not finish. Check your connection and run the cell again.', 'network')
+
+
+def _end(proc) -> None:
+    """Ends one child. Never raises."""
+    try:
+        proc.terminate()
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+
+REGISTERED = re.compile(r'registered\s+tunnel\s+connection|connection\s+\S+\s+registered', re.I)  # "Registered tunnel connection connIndex=0 ..."
+RATE_LIMITED = re.compile(r'\b429\b|too\s+many\s+requests|rate.?limit|error\s+code:?\s*1015', re.I)
+
+
+class _Retry(Exception):
+    """One tunnel launch failed. kind 'try': it got far enough to count as a connection try (an address but no connection, a
+    failed check, a program that cannot start). 'busy': the service said 429. 'early': it ended before any address."""
+
+    def __init__(self, kind: str = 'try'):
+        super().__init__()
+        self.kind = kind
+
+
+def _is_dns(e: urllib.error.URLError) -> bool:
+    r = e.reason
+    return isinstance(r, socket.gaierror) or any(w in str(r).lower() for w in ('name or service', 'name resolution', 'getaddrinfo'))
+
+
+def _check(url: str, token: str, proc, until: float) -> bool:
+    """/api/status through the public address with the token. True when it answers, or when the only thing wrong is that the
+    brand new name has not reached this machine's DNS yet, every time (its connection is registered, and the person's own
+    browser looks the name up on its own); False for anything else (an edge error such as 404 or 530 is retried until the
+    window ends and then fails), or when the tunnel program ends."""
+    only_lag = True
+    while True:
+        try:
+            _within(max(2.0, min(10.0, until - time.monotonic())), _get, url + '/api/status', {'Authorization': f'Bearer {token}'}, total=8)
+            return True
+        except urllib.error.HTTPError as e:
+            only_lag = False  # 404 / 530 (the edge does not know the name yet) are asked again until the window ends, never trusted
+        except urllib.error.URLError as e:
+            only_lag = only_lag and _is_dns(e)
+        except (TimeoutError, *NET_ERRORS):
+            only_lag = False
+        if proc.poll() is not None:
+            return False
+        if time.monotonic() + 2 >= until:
+            return only_lag
+        time.sleep(1.5)
+        _tick()
+
+
+def _auth_servers() -> list[tuple[str, int]]:
+    """(address, port) of trycloudflare.com's name servers, found with the ordinary resolver (their own names are old, so
+    that is safe). Empty when they cannot be resolved."""
+    found = []
+    for name in AUTH_NS:
+        try:
+            infos = _within(3, socket.getaddrinfo, name, AUTH_PORT, socket.AF_INET, socket.SOCK_DGRAM)
+        except (OSError, TimeoutError):
+            continue
+        found += [(i[4][0], AUTH_PORT) for i in infos[:1]]
+    return found
+
+
+def _dns_answer(data: bytes, qid: int, question: bytes) -> str | None:
+    """'found' (an A record), 'missing' (NXDOMAIN, or no A record), or None for anything that is not a proper answer to OUR
+    question: wrong id, wrong question, not a reply, a server error, a short or garbled packet."""
+    try:
+        rid, flags, qd, an = struct.unpack('>HHHH', data[:8])
+        if rid != qid or not flags & 0x8000 or qd != 1 or data[12:12 + len(question)].lower() != question:
+            return None
+        if flags & 15 == 3:
+            return 'missing'
+        if flags & 15 != 0:
+            return None
+        pos = 12 + len(question)
+        for _ in range(an):
+            while True:  # the record's name: labels or a pointer
+                n = data[pos]
+                if n & 0xC0 == 0xC0:
+                    pos += 2
+                    break
+                pos += 1 + n
+                if n == 0:
+                    break
+            kind, klass, _ttl, size = struct.unpack('>HHIH', data[pos:pos + 10])
+            pos += 10 + size
+            if pos > len(data):
+                return None
+            if kind == 1 and klass == 1 and size == 4:
+                return 'found'
+        return 'missing'
+    except (struct.error, IndexError):
+        return None
+
+
+def _ask(server: tuple[str, int], host: str) -> str | None:
+    """One plain UDP query (A record, no recursion, random id) to one name server. Only the host name is sent."""
+    qid = secrets.randbits(16)
+    question = b''.join(bytes([len(p)]) + p.encode() for p in host.lower().split('.')) + b'\0' + struct.pack('>HH', 1, 1)
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.settimeout(AUTH_TIMEOUT_S)
+            s.sendto(struct.pack('>HHHHHH', qid, 0, 1, 0, 0, 0) + question, server)
+            for _ in range(8):  # a stray or wrong packet is ignored and the wait goes on
+                data, peer = s.recvfrom(1500)
+                if peer[0] == server[0]:
+                    answer = _dns_answer(data, qid, question)
+                    if answer:
+                        return answer
+    except OSError:
+        pass
+    return None
+
+
+def _name_ready(host: str, until: float) -> str:
+    """Polls the name servers about once a second. 'found': they all that answered say the name exists. 'missing': they
+    answered, but the name never appeared before `until`. 'blind': they could not be asked (nothing valid came back)."""
+    servers = _auth_servers()
+    seen, quiet = False, 0
+    while servers:
+        got = [r for r in (_ask(sv, host) for sv in servers) if r]
+        if got:
+            seen = True
+            if all(r == 'found' for r in got):
+                return 'found'
+        else:
+            quiet += 1
+            if not seen and quiet >= 2:
+                break
+        if time.monotonic() + 1 >= until:
+            return 'missing' if seen else 'blind'
+        time.sleep(1)
+        _tick()
+    return 'blind'
+
+
+def _attempt(binary: Path, port: int, token: str, n: int, proto: str | None, end: float) -> str:
+    """One try: start the tunnel program (its own log), wait for the address AND a registered connection, check the link."""
+    log = LOG_DIR / f'cloudflared-{n}.log'
+    cmd = [str(binary), 'tunnel', '--no-autoupdate', *(['--protocol', proto] if proto else []), '--url', f'http://127.0.0.1:{port}']
+    fh = None
+    try:
+        fh = log.open('wb')  # logs go to a file, never a pipe nobody reads (a full pipe stalls cloudflared)
+        proc = subprocess.Popen(cmd, stdout=fh, stderr=subprocess.STDOUT)
+    except OSError:
+        if fh:
+            fh.close()
+        raise _Retry() from None
+    PROCS['tunnel'] = proc
+    _save_pids()
+    give = min(end, time.monotonic() + ATTEMPT_S)
+    url, registered = None, False
+    try:
+        while True:
+            ended = proc.poll() is not None  # asked first, so the log read below holds everything it wrote
+            text = log.read_text(errors='replace') if log.exists() else ''
+            url, registered = url or tunnel_url(text), registered or bool(REGISTERED.search(text))
+            if ended:  # it ended on its own: no waiting. Before any address that is the service saying no, not a failed connection
+                raise _Retry(('busy' if RATE_LIMITED.search(text) else 'early') if not url else 'try')
+            if url and registered:
+                break
+            if time.monotonic() >= give:
+                raise _Retry()
+            time.sleep(0.5)
+            _tick()
+        _note('Checking the link')
+        asked = time.monotonic()
+        name = _name_ready(url.split('//', 1)[1], min(end, asked + DNS_WINDOW_S))  # before anything uses the system resolver
+        if name == 'missing':
+            raise _Retry()  # the name servers answered and the name is not there: a failed try, not lag
+        if name == 'blind':
+            _wait(max(0.0, BLIND_WAIT_S - (time.monotonic() - asked)))
+        if not _check(url, token, proc, min(end, time.monotonic() + CHECK_S)):
+            raise _Retry()
+        return url
+    except BaseException:
+        _end(proc)
+        PROCS['tunnel'] = None
+        fh.close()
+        raise
+
+
+def tunnel(port: int = PORT, token: str = '') -> str:
+    """Opens a quick tunnel and returns its address once it really works. Up to three connection tries (default protocol, then
+    http2), each noticing an early exit at once and ending its own process before the next. A launch the service refuses (429)
+    or that ends before any address does not use up a try: it is asked again with growing pauses, and rate limiting extends the
+    deadline from TUNNEL_TOTAL_S to BUSY_TOTAL_S."""
+    t0 = time.monotonic()
+    limit = t0 + TUNNEL_TOTAL_S
+    binary = ensure_binary(seconds=min(BINARY_S, limit - t0))
+    launches = tries = waits = 0
+    last = 'try'
+    while tries < len(PROTOCOLS) and limit - time.monotonic() >= 10:
+        _note(BUSY_NOTE if last == 'busy' else f'Trying again ({tries + 1} of {len(PROTOCOLS)})' if tries else None)
+        launches += 1
+        try:
+            return _attempt(binary, port, token, launches, PROTOCOLS[tries], limit)
+        except _Retry as r:
+            last = r.kind
+        if last == 'busy':
+            limit = t0 + BUSY_TOTAL_S
+        if last == 'try':
+            tries, pause = tries + 1, 2.0
+        else:
+            pause, waits = BUSY_PAUSES[min(waits, len(BUSY_PAUSES) - 1)] + random.uniform(0, 2), waits + 1
+        pause = min(pause, limit - time.monotonic() - 10)
+        if pause <= 0 and last != 'try':
+            break  # no room left for another pause and a launch: the service said no until the end
+        if pause > 0 and tries < len(PROTOCOLS):
+            _wait(pause)
+    if last == 'busy':
+        raise BootError('The link service is busy. Wait a minute and run the cell again.', 'link_busy')
+    raise BootError(f'The private link did not open after {len(PROTOCOLS)} tries. Run the cell again.' if tries >= len(PROTOCOLS)
+                    else 'The private link did not open in time. Run the cell again.', 'link')
 
 
 def tunnel_url(text: str) -> str | None:
@@ -179,6 +644,8 @@ def connect_link(site: str, tunnel: str, token: str) -> str:
 # inline HTML and CSS: no script, no image, no font and no address other than Haze's own is ever loaded or called.
 STEPS = ('GPU found', 'Haze Upscaler downloaded and checked', 'Models ready', 'Private link open')
 WORKING = ('Looking for your GPU', 'Downloading and checking', 'Starting the worker', 'Opening your private link')
+UNREACHABLE = 'The link service could not be reached. Your GPU and your files are safe. Trying again every minute.'
+RELINKED = 'Your private link changed. Press Connect to Haze again.'
 QUIET_LINE = 'Your files go from your browser to this session. Nothing is stored after it ends.'
 # The real Haze wordmark (assets/logo.svg on the site), path data unchanged. Never redrawn.
 WORDMARK = ('<svg class="hz-logo" viewBox="0 0 461 100" role="img" aria-label="Haze" focusable="false"><g fill="currentColor">'
@@ -198,15 +665,22 @@ ERRORS = {
                 ['Run the cell again.', 'If it keeps happening, check your connection.']),
     'outdated': ('This notebook is out of date', 'A newer Haze Upscaler is out and this copy does not match it.',
                  ['Open the newest notebook from the Haze page and press play there.']),
-    'link': ('The private link could not open', 'Your GPU is fine. Only the link to it did not start.',
+    'link': ('The private link could not open', 'Your GPU is fine. Only the link to it did not open.',
              ['Run the cell again.']),
-    'link_lost': ('The private link stopped', 'Your GPU session is fine, but the link to it closed.', ['Run the cell again.']),
+    'link_busy': ('The link service is busy', 'Your GPU is fine. Too many links are being opened right now.',
+                  ['Wait a minute.', 'Run the cell again.']),
+    'link_lost': ('The private link stopped', 'The link kept closing, so Haze Upscaler was stopped and files from this session are gone.',
+                  ['Run the cell again.']),
     'worker_lost': ('Haze Upscaler stopped', 'The worker on this GPU ended, so files from this session are gone.', ['Run the cell again.']),
     'start': ('Haze Upscaler did not start', 'The worker did not answer in time.', ['Run the cell again.']),
+    'network': ('The download did not finish', 'The connection dropped or was too slow. Nothing was installed.',
+                ['Run the cell again.', 'If it keeps happening, check your connection.']),
+    'port': ('Haze Upscaler is already running', 'An earlier run on this session is still using the worker, and it could not be ended safely.',
+             ['Open Runtime, then Restart session.', 'Press play on this cell again.']),
     'site': ('That site address is not allowed', 'HAZE_SITE must be https://tikhaze.com. Nothing was started.',
              ['Remove HAZE_SITE, or set it to https://tikhaze.com.', 'Press play again.']),
 }
-DEFAULT_ERROR = ('Something went wrong', '', ['Run the cell again.'])
+DEFAULT_ERROR = ('Something went wrong', '', ['Run the cell again.', 'If it keeps happening, open Runtime, then Restart session.'])
 
 
 def fmt_s(seconds: float) -> str:
@@ -235,12 +709,16 @@ class Card:
         self.error: tuple[str, str] | None = None
         self.live: dict | None = None  # what the worker says once ready: connected, job counts, GPU memory
         self.stopped = False
+        self.note: str | None = None  # a short line beside the active step ("Trying again (2 of 3)")
+        self.reconnecting = False  # the worker is fine and a new private link is being opened
+        self.relinked = False  # the link is a new one: the person must press Connect again
+        self.unreachable = False  # reconnecting, and the link service could not be reached on the last try
 
     def begin(self, i: int) -> None:
-        self.state[i], self.started[i] = 'active', self.clock()
+        self.state[i], self.started[i], self.note = 'active', self.clock(), None
 
     def finish(self, i: int) -> None:
-        self.state[i] = 'done'
+        self.state[i], self.note = 'done', None
         self.took[i] = self.clock() - (self.started[i] if self.started[i] is not None else self.clock())
         if all(s == 'done' for s in self.state):
             self.t_end = self.clock()
@@ -248,6 +726,7 @@ class Card:
     def fail(self, kind: str, message: str) -> None:
         self.state = ['failed' if s == 'active' else s for s in self.state]
         self.error = (kind, message)
+        self.note, self.reconnecting, self.unreachable = None, False, False
         self.t_end = self.clock()
 
     @property
@@ -267,8 +746,10 @@ class Card:
             lines.append(self.error[1])
         if self.stopped:
             lines.append('Stopped. Press play to start again.')
+        if self.unreachable:
+            lines.append(UNREACHABLE)
         if self.ready:
-            lines += [f'Connect to Haze: {self.link}', KEEP_OPEN]
+            lines += ([RELINKED] if self.relinked else []) + [f'Connect to Haze: {self.link}', KEEP_OPEN]
         return lines
 
 
@@ -351,7 +832,11 @@ def _step(i: int, card: Card) -> str:
         if i == 0 and card.gpu:
             detail = f'{_e(card.gpu[0])}{", " + str(card.gpu[1]) + " GB" if card.gpu[1] else ""} &middot; {detail}'
     elif state == 'active':
-        detail = WORKING[i]
+        detail = 'Reopening your private link' if i == 3 and card.reconnecting else WORKING[i]
+        if card.note:
+            detail += f' &middot; {_e(card.note)}'
+        if card.started[i] is not None:
+            detail += f' &middot; {int(max(0, card.clock() - card.started[i]))} s'
     else:
         detail = ''
     return (f'<li class="hz-step" data-state="{state}"><span class="hz-mark">{mark}</span>'
@@ -396,8 +881,12 @@ def render(card: Card) -> str:
         if card.error[0] not in ERRORS:
             why = card.error[1]
         head = f'<h2 class="hz-title">{_e(title)}</h2><p class="hz-sub">{_e(why)}</p>'
+    elif card.reconnecting:
+        sub = UNREACHABLE if card.unreachable else 'Your GPU and your files are safe. Opening a new private link.'
+        head = f'<h2 class="hz-title">Reconnecting</h2><p class="hz-sub">{_e(sub)}</p>'
     elif card.ready:
-        head = f'<h2 class="hz-title">Your GPU is ready</h2><p class="hz-sub">Ready in {fmt_s(card.elapsed())}.</p>'
+        sub = RELINKED if card.relinked else f'Ready in {fmt_s(card.elapsed())}.'
+        head = f'<h2 class="hz-title">Your GPU is ready</h2><p class="hz-sub">{_e(sub)}</p>'
     else:
         head = '<h2 class="hz-title">Getting your GPU ready</h2><p class="hz-sub">About a minute. Keep this tab open.</p>'
     bar = ''.join(f'<span data-state="{s}"></span>' for s in card.state)
@@ -435,14 +924,14 @@ class Screen:
 
     def __init__(self):
         self.handle = None
-        self._printed = 0
+        self._seen: set[str] = set()
 
     def update(self, card: Card) -> None:
         if not in_notebook():
-            lines = card.text()
-            for line in lines[self._printed:]:
-                print(line)
-            self._printed = len(lines)
+            for line in card.text():
+                if line not in self._seen:
+                    self._seen.add(line)
+                    print(line)
             return
         from IPython.display import HTML, display
         if self.handle is None:
@@ -471,34 +960,74 @@ def stop_all() -> None:
     """Ends the worker and the tunnel. Never raises: it runs when the person presses Stop."""
     for key in ('tunnel', 'worker'):
         proc = PROCS.get(key)
-        if proc is None:
-            continue
-        try:
-            proc.terminate()
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-        except Exception:
-            pass
+        if proc is not None:
+            _end(proc)
+    try:
+        PID_FILE.unlink()
+    except OSError:
+        pass
+
+
+def reopen(card: Card, screen, token: str, port: int) -> bool:
+    """The tunnel died but the worker did not. A quick tunnel cannot come back under its old name, so open a new one (the
+    same bounded tries); the worker, its token and the person's files stay. False when no new link could be opened."""
+    PROCS['tunnel'] = None
+    again = card.reconnecting  # already waiting for the link service: keep the seconds running
+    card.reconnecting, card.link, card.live, card.t_end, card.unreachable = True, None, None, None, False
+    if again:
+        card.note = None
+    else:
+        card.begin(3)
+    screen.update(card)
+    try:
+        link = connect_link(card.site, tunnel(port, token), token)
+    except Exception:
+        return False
+    card.link, card.reconnecting, card.relinked, card.unreachable = link, False, True, False
+    card.finish(3)
+    screen.update(card)
+    return True
 
 
 def watch(card: Card, screen, token: str, port: int = PORT) -> None:
-    """Keeps the cell alive after Ready: every few seconds it rewrites the same card with what the worker says. If the
-    tunnel or the worker dies it shows that card; if the cell is interrupted it stops both and shows Stopped."""
+    """Keeps the cell alive after Ready: every few seconds it rewrites the same card with what the worker says. If the tunnel
+    dies it opens a new one and asks the person to press Connect again. If no new link can be opened the worker stays (and so
+    do the person's files) and the link service is asked again every REOPEN_EVERY_S until it answers or the person stops the
+    cell. Only a worker that died, or a link that keeps dropping quickly (more than RECONNECTS_MAX times, each within
+    RECONNECT_RESET_S of the last), ends the run on an error card. An interrupt stops both and shows Stopped."""
+    _bind(card, screen)
+    lost, up_since, next_try = 0, time.monotonic(), 0.0
     try:
         while True:
-            for key, kind in (('tunnel', 'link_lost'), ('worker', 'worker_lost')):
-                proc = PROCS.get(key)
-                if proc is not None and proc.poll() is not None:
-                    if kind == 'link_lost':
-                        card.state[3] = 'failed'
-                        card.link = None
-                    else:
-                        card.state[2] = 'failed'  # the worker is the step that stopped
-                    card.fail(kind, ERRORS[kind][1])
+            now = time.monotonic()
+            worker, link = PROCS.get('worker'), PROCS.get('tunnel')
+            if worker is not None and worker.poll() is not None:
+                card.state[2] = 'failed'  # the worker is the step that stopped
+                card.link = None
+                card.fail('worker_lost', ERRORS['worker_lost'][1])
+                stop_all()
+                screen.update(card)
+                return
+            dead = link is not None and link.poll() is not None
+            if dead and not card.reconnecting:
+                lost = 1 if now - up_since >= RECONNECT_RESET_S else lost + 1  # a link that held for a while starts the count again
+                if lost > RECONNECTS_MAX:
+                    card.state[3] = 'failed'
+                    card.link = None
+                    card.fail('link_lost', ERRORS['link_lost'][1])
                     stop_all()
                     screen.update(card)
                     return
+            if dead or card.reconnecting:
+                if now >= next_try:
+                    if reopen(card, screen, token, port):
+                        up_since, next_try = time.monotonic(), 0.0
+                        continue
+                    card.unreachable, card.note = True, 'Trying again in about a minute'
+                    next_try = time.monotonic() + REOPEN_EVERY_S
+                screen.update(card)
+                time.sleep(POLL_S)
+                continue
             status = local_status(token, port)
             if status is not None:
                 card.live = _live_from(status)
@@ -526,11 +1055,35 @@ def run_bench(app: Path) -> int:
     return p.wait()
 
 
+STEP_FAILED = ('Your GPU could not be checked.', 'The download could not finish.', 'Haze Upscaler could not start.',
+               'The private link could not open.')
+
+
+def _give_up(card: Card, screen, kind: str, message: str, token: str | None, error: BaseException | None = None) -> None:
+    """Ends the run on a failed card: both children stopped, and nothing secret in anything shown or written."""
+    link = card.link
+    card.link = None
+    if error is not None:
+        try:
+            with SETUP_LOG.open('a', encoding='utf-8') as f:
+                f.write(scrub(f'{type(error).__name__}: {error}', token or '', link or '') + '\n')
+        except Exception:
+            pass
+    card.fail(kind, scrub(message, token or '', link or ''))
+    stop_all()
+    try:
+        screen.update(card)
+    except Exception:
+        pass
+
+
 def main(site: str | None = None, bundle_sha256: str = '', bundle_version: str = '', latest_url: str = LATEST_URL,
          screen=None, clock=time.monotonic) -> None:
     screen = screen or Screen()
     site = site or os.environ.get('HAZE_SITE') or DEFAULT_SITE  # test-only override; the notebook form has no field for it
     card = Card(site if site in ALLOWED_SITES else DEFAULT_SITE, clock)
+    _bind(card, screen)
+    token = None
     try:
         card.site = clean_site(site)
     except BootError as e:
@@ -548,6 +1101,7 @@ def main(site: str | None = None, bundle_sha256: str = '', bundle_version: str =
         card.finish(0)
         card.begin(1)
         screen.update(card)
+        reap_stale()
         app = install(latest_url, ROOT, bundle_sha256, bundle_version)
         card.finish(1)
         if os.environ.get('HAZE_DEV_BENCH') == '1':  # developer entry: the T4 proof replaces the worker (the same checked bundle)
@@ -563,14 +1117,14 @@ def main(site: str | None = None, bundle_sha256: str = '', bundle_version: str =
         card.finish(2)
         card.begin(3)
         screen.update(card)
-        card.link = connect_link(card.site, tunnel(), token)
+        card.link = connect_link(card.site, tunnel(PORT, token), token)
         card.finish(3)
         screen.update(card)
         watch(card, screen, token)
     except BootError as e:
-        card.link = None
-        card.fail(e.kind, str(e))
-        stop_all()
-        screen.update(card)
+        _give_up(card, screen, e.kind, str(e), token)
     except KeyboardInterrupt:
         _stopped(card, screen)
+    except Exception as e:  # anything unexpected still ends on a card, with both children stopped
+        step = next((i for i, st in enumerate(card.state) if st == 'active'), 3)
+        _give_up(card, screen, 'unexpected', f'{STEP_FAILED[step]} Nothing is left running.', token, e)
