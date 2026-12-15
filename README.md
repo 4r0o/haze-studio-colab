@@ -13,7 +13,7 @@ Cloudflare tunnel; Haze's servers never see them.
 
 ## Model choices and previews
 
-Under Settings, choose **Import ONNX models** to send supported weights to your Colab runtime. Use only files you have permission to use. The worker verifies the file hashes. No private model files are distributed here. Imported models replace the corresponding choices for that runtime. The original options remain available for stages without an imported model.
+Under Settings, pick an enhancement model in Crisp or Boost, or a motion model in Glide or Boost with a frame-rate change. Choose Standard to return to the built-in options. The worker downloads the selected variant automatically, verifies the size and SHA-256, and caches it for this runtime. A new runtime downloads what it needs again. No manual model uploads are required.
 
 Choose **Auto** to analyze a sample or set cleanup manually. **Preview first 2 seconds** renders a silent sample you can compare with your original before running the full video. Keep your tab open while the worker prepares the GPU on first use.
 
