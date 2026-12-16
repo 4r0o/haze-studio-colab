@@ -25,8 +25,8 @@ not be edited or deleted for new work (kept only for reference/rollback).
    - `encode.py`: `auto` uses H.265 only if `hevc_nvenc` works; faster CPU presets.
    - `bootstrap.py`: pinned ONNX Runtime GPU wheel preinstall with `%` progress; Serveo + Pinggy + Cloudflare
      tunnels (host list in connect link); `wait_dns` for Cloudflare; sealed `Z2`/legacy `Z1` open.
-   - `upscaler.js` (site): polling continues after SSE ends, skips SSE on Serveo/Pinggy, multi-host download with
-     byte-count verification, Serveo downloads last.
+   - `upscaler.js` (site): polling continues after SSE ends, skips SSE on Serveo/Pinggy, same-origin service-worker native download bridge (`/__zynk-dl/`),
+     no File System Access `.crswap` files, same-origin `/__zynk-dl/` service-worker download bridge (native browser download, no `.crswap`), Serveo downloads last.
 7. **Docs are part of the change**: update this file, `README.md`, and the workbench `sites/zynk/README.md` /
    `docs/MAP.md` whenever versions, bundle hashes, notebook pins or links change.
 
