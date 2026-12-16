@@ -29,13 +29,13 @@ The sealed notebook is also mirrored at https://zynk4k.vercel.app/ZYNK_Upscaler_
 
 | Path | What it is |
 |---|---|
-| `ZYNK_Upscaler_FINAL.ipynb` | The current **sealed** ZYNK notebook (worker 1.9.0). Cell 1 checks the access code; cell 2 redeems the code for the key, opens the ChaCha20-Poly1305 payload, and runs the bootstrap inside it. |
+| `ZYNK_Upscaler_FINAL.ipynb` | The current **sealed** ZYNK notebook (worker 1.10.0). Cell 1 checks the access code; cell 2 redeems the code for the key, opens the ChaCha20-Poly1305 payload, and runs the bootstrap inside it. |
 | `ZYNK_Upscaler.ipynb` | Same sealed build (served copy name). |
 | `HazeUpscaler.ipynb` | Same sealed notebook under the old repository filename so existing GitHub-Colab links keep working. |
 | `bootstrap.py` | Readable copy of the bootstrap embedded (sealed) inside the notebook: GPU check, bundle install/verify, pinned ONNX Runtime GPU wheel install, Serveo + Pinggy + Cloudflare tunnels, connect card. |
 | `colab/` | Notebook build sources: `seal.py` (ChaCha20-Poly1305 AEAD, legacy `Z1` open support), `sealed_notebook.py`, `build_notebook.py`, `build_notebook_final.py`, `bootstrap.py`. |
 | `worker/zynk_studio/` | Worker source (FastAPI server, uploads, job queue, ONNX tools `proteus`/`motion`, ONNX Runtime install/loader, encoder/export, mux). |
-| `worker/dist/zynk-studio-1.9.0.bin` + `worker/dist/latest.json` | The current **sealed** worker bundle (pinned by version + SHA-256 in the notebook). |
+| `worker/dist/zynk-studio-1.10.0.bin` + `worker/dist/latest.json` | The current **sealed** worker bundle (pinned by version + SHA-256 in the notebook). |
 | `LICENSES.md` | Licences of the models and libraries the worker uses. |
 | `legacy/haze/` | Frozen previous Haze Upscaler repo contents (old bootstrap, notebook, dist zips, banner, README/AGENTS). |
 
@@ -49,7 +49,7 @@ running the notebook only needs this repository and that site.
 - **Access gate + encryption**: the notebook payload and worker bundle are `Z2` blobs sealed with **ChaCha20-Poly1305
   (RFC 8439)** using the 256-bit `ZYNK_CODE_KEY` from the site's server environment. The notebook has no key, no
   readable bootstrap and no worker pin; `POST /api/access/redeem` returns the key only for a currently valid code.
-- **Worker 1.9.0**: decrypted Topaz ONNX models only (`proteus` = Proteus 4 / Iris 3, `motion` = Apollo 8 / Chronos 2).
+- **Worker 1.10.0**: decrypted Topaz ONNX models only (`proteus` = Proteus 4 / Iris 3, `motion` = Apollo 8 / Chronos 2).
   Pinned `onnxruntime-gpu` wheel per Colab image (`(CUDA 13, cp313)` → 1.32.0 cu13, mirrored in 6 parallel parts;
   CUDA 12 → 1.24.4), preinstalled during cell 2 into `/tmp/.zynk-cache/wheels`; `onnxruntime.preload_dlls()` loads
   CUDA/cuDNN from Colab's PyTorch wheels. `/api/status` reports `onnx: {ort, providers, sessions, pool}`.
@@ -61,7 +61,7 @@ running the notebook only needs this repository and that site.
   between hosts for API calls, job polling and downloads; Serveo cuts long streams/downloads at ~9 MB, so downloads
   prefer Pinggy/Cloudflare first. Job progress polls `/api/jobs` every 0.8 s (SSE only on Cloudflare) and shows the live
   frame counter and 1–99% bar.
-- **Fixed in 1.9.0** (this notebook): full-frame audio mux, smooth progress bar, Pinggy third tunnel, download retry +
+- **Fixed in 1.10.0** (this notebook): full-frame audio mux, smooth progress bar, Pinggy third tunnel, download retry +
   byte-count verification, ONNX runtime preinstall with progress, parallel tiles, session failover and H.264 export.
 
 ## Rebuild (maintainers)

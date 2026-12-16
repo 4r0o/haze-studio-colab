@@ -348,14 +348,17 @@ def save_step(ws: Workspace, video: Path, job, progress, export, stretch: float 
     out = mux(video, job.input, ws.final, export.keep_audio if export else True,
               lambda: progress.note('The sound was converted to AAC because the file type cannot hold the original.'),
               stretch=stretch)
-    # A damaged file is never announced as done: decode it once before finishing the job.
+    # A damaged picture is never announced as done. Check the VIDEO stream only: a quirky original audio track copied
+    # from the source (odd AAC/Opus timing) must not fail an otherwise playable export.
     try:
-        check = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(out), '-f', 'null', '-'],
+        check = subprocess.run(['ffmpeg', '-nostdin', '-v', 'error', '-i', str(out), '-map', '0:v:0', '-an', '-f', 'null', '-'],
                                capture_output=True, timeout=600)
         if check.returncode != 0:
-            raise JobError('The saved file failed its decode check. Try again with a smaller size.')
+            raise JobError('The saved video failed its decode check. Try again with a smaller size.')
     except subprocess.TimeoutExpired:
-        raise JobError('The saved file took too long to verify. Try again with a smaller size.') from None
+        raise JobError('The saved video took too long to verify. Try again with a smaller size.') from None
+    except OSError:
+        pass  # ffmpeg missing here: the writer already encoded it successfully; do not block the Colab Files copy
     colab_path = _keep_in_colab(out, job)
     if colab_path:
         progress.note(f'Saved copy in Colab Files: {colab_path}')
