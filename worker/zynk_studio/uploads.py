@@ -33,7 +33,7 @@ from .media import probe as real_probe
 
 CHUNK_SIZE = 32 * 1024 * 1024
 MAX_BODY = 64 * 1024 * 1024
-MAX_FILE = 10 * 1024 ** 3
+MAX_FILE = 20 * 1024 ** 3
 MAX_OPEN = 50
 ID_RE = re.compile(r'^[0-9a-f]{32}$')
 COPY_BLOCK = 4 * 1024 * 1024
