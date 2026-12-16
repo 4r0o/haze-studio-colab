@@ -99,6 +99,177 @@ def _cache_file(cache: Path, key: str) -> Path:
     return Path(cache) / (hashlib.sha256(('zynk-component-v1:topaz-onnx:' + key).encode()).hexdigest()[:24] + '.onnx')
 
 
+# ----------------------------------------------------------------- ONNX graph fix
+# fp16 ReduceMean overflows to Inf/NaN on the CUDA execution provider in the decrypted Apollo 8 graph (40
+# ReduceMean nodes). A NaN tile becomes a black square after the uint8 cast and blend. Wrapping every fp16
+# ReduceMean in Cast(fp32) -> ReduceMean -> Cast(fp16) runs just those reductions in fp32, like Topaz's runtime.
+# Pure protobuf bytes: no onnx package is needed in Colab.
+_WD_FLOAT, _WD_FLOAT16, _AT_INT = 1, 10, 2
+
+
+def _pb_read_varint(data: bytes, i: int):
+    value, shift = 0, 0
+    while True:
+        b = data[i]
+        value |= (b & 0x7F) << shift
+        i += 1
+        if b < 0x80:
+            return value, i
+        shift += 7
+        if shift > 63 or i >= len(data):
+            raise ValueError('bad varint')
+
+
+def _pb_varint(value: int) -> bytes:
+    out = bytearray()
+    while value >= 0x80:
+        out.append((value & 0x7F) | 0x80)
+        value >>= 7
+    out.append(value)
+    return bytes(out)
+
+
+def _pb_parse(data: bytes) -> list:
+    out, i, n = [], 0, len(data)
+    while i < n:
+        key, i = _pb_read_varint(data, i)
+        fn, wt = key >> 3, key & 7
+        if fn == 0:
+            raise ValueError('field number 0')
+        if wt == 0:
+            start = i
+            _, i = _pb_read_varint(data, i)
+            out.append((fn, wt, data[start:i]))
+        elif wt == 1:
+            out.append((fn, wt, data[i:i + 8]))
+            i += 8
+        elif wt == 2:
+            ln, i = _pb_read_varint(data, i)
+            if i + ln > n:
+                raise ValueError('length-delimited field out of bounds')
+            out.append((fn, wt, data[i:i + ln]))
+            i += ln
+        elif wt == 5:
+            out.append((fn, wt, data[i:i + 4]))
+            i += 4
+        else:
+            raise ValueError(f'unknown wire type {wt}')
+    return out
+
+
+def _pb_write(fields) -> bytes:
+    out = bytearray()
+    for fn, wt, raw in fields:
+        out += _pb_varint((fn << 3) | wt)
+        if wt == 2:
+            out += _pb_varint(len(raw))
+        out += raw
+    return bytes(out)
+
+
+def _pb_first_string(fields, num: int) -> str:
+    for fn, wt, raw in fields:
+        if fn == num and wt == 2:
+            return raw.decode('utf-8', 'replace')
+    return ''
+
+
+def _pb_set_first_string(fields, num: int, value: str):
+    for i, (fn, wt, _raw) in enumerate(fields):
+        if fn == num and wt == 2:
+            fields[i] = (fn, wt, value.encode('utf-8'))
+            return fields
+    fields.append((num, 2, value.encode('utf-8')))
+    return fields
+
+
+def _pb_value_info_name_type(raw: bytes):
+    fields = _pb_parse(raw)
+    name = _pb_first_string(fields, 1)
+    for fn, wt, val in fields:
+        if fn == 2 and wt == 2:
+            for gfn, gwt, gval in _pb_parse(val):
+                if gfn == 1 and gwt == 2:
+                    for hfn, hwt, hval in _pb_parse(gval):
+                        if hfn == 1 and hwt == 0:
+                            v, _ = _pb_read_varint(hval, 0)
+                            return name, int(v)
+    return name, 0
+
+
+def _pb_cast_node(inp: str, out: str, to_type: int) -> bytes:
+    attr = [(1, 2, b'to'), (3, 0, _pb_varint(to_type)), (20, 0, _pb_varint(_AT_INT))]
+    node = [(1, 2, inp.encode('utf-8')), (2, 2, out.encode('utf-8')), (4, 2, b'Cast'), (5, 2, _pb_write(attr))]
+    return _pb_write(node)
+
+
+def patch_fp16_reducemean(model: bytes):
+    """Returns (patched_bytes_or_None, wrapped_node_count). Wraps fp16 ReduceMean nodes in fp32 casts."""
+    mf = _pb_parse(model)
+    gi = next((i for i, f in enumerate(mf) if f[0] == 7 and f[1] == 2), -1)
+    if gi < 0:
+        return None, 0
+    gf = _pb_parse(mf[gi][2])
+    name_type = {}
+    for fn, wt, raw in gf:
+        if fn in (11, 12, 13) and wt == 2:
+            try:
+                nm, et = _pb_value_info_name_type(raw)
+            except Exception:
+                continue
+            if nm:
+                name_type[nm] = et
+    new_graph, count, idx = [], 0, 0
+    for fn, wt, raw in gf:
+        if fn != 1 or wt != 2:
+            new_graph.append((fn, wt, raw))
+            continue
+        idx += 1
+        try:
+            nf = _pb_parse(raw)
+        except Exception:
+            new_graph.append((fn, wt, raw))
+            continue
+        if _pb_first_string(nf, 4) != 'ReduceMean':
+            new_graph.append((fn, wt, raw))
+            continue
+        in0, out0 = _pb_first_string(nf, 1), _pb_first_string(nf, 2)
+        if not in0 or not out0 or name_type.get(out0) != _WD_FLOAT16:
+            new_graph.append((fn, wt, raw))
+            continue
+        count += 1
+        mid_in, mid_out = f'{in0}__rmf32i{idx}', f'{out0}__rmf32o{idx}'
+        c1 = _pb_cast_node(in0, mid_in, _WD_FLOAT)
+        rm = _pb_set_first_string(list(nf), 1, mid_in)
+        rm = _pb_set_first_string(rm, 2, mid_out)
+        c2 = _pb_cast_node(mid_out, out0, _WD_FLOAT16)
+        new_graph.append((1, 2, c1))
+        new_graph.append((1, 2, _pb_write(rm)))
+        new_graph.append((1, 2, c2))
+    if count == 0:
+        return None, 0
+    mf[gi] = (7, 2, _pb_write(new_graph))
+    return _pb_write(mf), count
+
+
+def _probe_apollo(sess) -> None:
+    """Runs one deterministic tile through the CUDA Apollo session: the first frame must be finite and not black."""
+    yy, xx = np.mgrid[0:384, 0:480].astype(np.float32)
+    feed = {}
+    for i in range(4):
+        frame = np.empty((384, 480, 3), dtype=np.float16)
+        frame[..., 0] = ((xx + i * 24) % 480) / 480.0
+        frame[..., 1] = ((yy + i * 12) % 384) / 384.0
+        frame[..., 2] = 0.5
+        feed[f'in{i}'] = frame[None]
+    try:
+        out = sess.run(None, feed)[0].astype(np.float32)
+    except Exception as exc:
+        raise JobError('Apollo 8 could not run on this GPU session. Try again, or pick Chronos 2.') from exc
+    if not np.isfinite(out).all() or float(out.max()) < 0.01:
+        raise JobError('Apollo 8 returned an invalid frame on this GPU. Try again, or pick Chronos 2.')
+
+
 def ensure_model(cache: Path, key: str, progress=None) -> Path:
     """Downloads (parts joined) + SHA-256 verified once into the hidden cache."""
     spec = MODELS[key]
@@ -363,26 +534,39 @@ def ort_module(progress=None, cache=None):
 
 
 def sessions(cache: Path, key: str, progress=None) -> list:
-    """Cached InferenceSessions for one model (weights downloaded once). Tiles run on different sessions in parallel."""
+    """Cached InferenceSessions for one model (weights downloaded once). Proteus/Iris tiles run on different
+    sessions in parallel; Apollo/Chronos run one tile at a time on a single session (heavy conv graphs on one GPU)."""
     with _LOCK:
         if key in _SESSIONS:
             return _SESSIONS[key]
         path = ensure_model(cache, key, progress)
+        raw = path.read_bytes()
+        patched, _fixed = patch_fp16_reducemean(raw)
+        model = patched if patched is not None else raw
+        del raw, patched
         ort = ort_module(progress, cache)
         _preload_ort(ort)
         so = ort.SessionOptions()
         so.log_severity_level = 3
         avail = ort.get_available_providers()
-        providers = [p for p in ('CUDAExecutionProvider', 'DmlExecutionProvider') if p in avail] + ['CPUExecutionProvider']
+        # HEURISTIC: no exhaustive cuDNN autotuning on every session (slow, needs extra workspace, and CUDA graph
+        # capture during multi-session autotuning is a known source of hangs/crashes on one GPU).
+        cuda_opts = {'cudnn_conv_algo_search': 'HEURISTIC', 'do_copy_in_default_stream': '1'}
+        providers = ([('CUDAExecutionProvider', cuda_opts)] if 'CUDAExecutionProvider' in avail else []) \
+            + (['DmlExecutionProvider'] if 'DmlExecutionProvider' in avail else []) + ['CPUExecutionProvider']
         gpu = _gpu_present()
+        pool = 1 if key in ('apollo', 'chronos') else _POOL
         made: list = []
         try:
-            for i in range(_POOL):
-                sess = ort.InferenceSession(str(path), so, providers=providers)
+            for _ in range(pool):
+                sess = ort.InferenceSession(model, so, providers=providers)
                 if gpu and 'CUDAExecutionProvider' not in sess.get_providers():
                     raise JobError('The ONNX runtime fell back to the CPU on this GPU session. Close the notebook tab, '
                                    'choose a T4 GPU, press play on the cell again and reconnect.')
                 made.append(sess)
+            del model
+            if key == 'apollo' and 'CUDAExecutionProvider' in made[0].get_providers():
+                _probe_apollo(made[0])
         except Exception:
             for sess in made:
                 try:

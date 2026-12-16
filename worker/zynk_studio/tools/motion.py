@@ -25,8 +25,9 @@ def motion_tiles(model: str, w: int, h: int) -> int:
 
 
 class ChronosInterpolator:
-    def __init__(self, sess):
+    def __init__(self, sess, on_tile=None):
         self.sessions = sess if isinstance(sess, (list, tuple)) else [sess]
+        self.on_tile = on_tile
         self.input = self.sessions[0].get_inputs()[0].name
         self.weight = blend_window(CH_TH, CH_TW, 1)
 
@@ -37,6 +38,7 @@ class ChronosInterpolator:
         xs = tile_starts(a.shape[1], CH_TW, OVERLAP)
         tchan = np.full((CH_TH, CH_TW, 1), float(t), dtype=np.float16)
         tiles = [(y0, x0) for y0 in ys for x0 in xs]
+        total = len(tiles)
         n = len(self.sessions)
 
         def work(item):
@@ -46,10 +48,19 @@ class ChronosInterpolator:
             x[0, :, :, 3:6] = b[y0:y0 + CH_TH, x0:x0 + CH_TW].astype(np.float16)
             x[0, :, :, 6:7] = tchan
             y = self.sessions[idx % n].run(None, {self.input: x})[0][0].astype(np.float32)
+            if not np.isfinite(y).all():
+                raise JobError('Chronos 2 returned an invalid frame on this GPU. Try again, or pick Apollo 8.')
             return y0, x0, y
 
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            results = list(pool.map(work, list(enumerate(tiles))))
+        if n == 1:  # one session: tiles run one after another, reporting each tile to the progress line
+            results = []
+            for i, (y0, x0) in enumerate(tiles):
+                results.append(work((0, (y0, x0))))
+                if self.on_tile:
+                    self.on_tile(i + 1, total)
+        else:
+            with ThreadPoolExecutor(max_workers=n) as pool:
+                results = list(pool.map(work, list(enumerate(tiles))))
         acc = np.zeros((a.shape[0], a.shape[1], 3), dtype=np.float32)
         wsum = np.zeros((a.shape[0], a.shape[1], 1), dtype=np.float32)
         for y0, x0, y in results:
@@ -60,8 +71,9 @@ class ChronosInterpolator:
 
 
 class ApolloInterpolator:
-    def __init__(self, sess):
+    def __init__(self, sess, on_tile=None):
         self.sessions = sess if isinstance(sess, (list, tuple)) else [sess]
+        self.on_tile = on_tile
         self.weight = blend_window(AP_TH, AP_TW, 1)
 
     def interp_blocks(self, window: list, ts: list) -> dict:
@@ -80,6 +92,7 @@ class ApolloInterpolator:
         ys = tile_starts(ph, AP_TH, OVERLAP)
         xs = tile_starts(pw, AP_TW, OVERLAP)
         tiles = [(y0, x0) for y0 in ys for x0 in xs]
+        total = len(tiles)
         n = len(self.sessions)
 
         def work(item):
@@ -88,10 +101,19 @@ class ApolloInterpolator:
             for i in range(4):
                 feed[f'in{i}'] = frames[i][y0:y0 + AP_TH, x0:x0 + AP_TW][None].astype(np.float16)
             out = self.sessions[idx % n].run(None, feed)[0][0]
+            if not np.isfinite(out).all():
+                raise JobError('Apollo 8 returned an invalid frame on this GPU. Try again, or pick Chronos 2.')
             return y0, x0, out
 
-        with ThreadPoolExecutor(max_workers=n) as pool:
-            results = list(pool.map(work, list(enumerate(tiles))))
+        if n == 1:  # one session: tiles run one after another, reporting each tile to the progress line
+            results = []
+            for i, (y0, x0) in enumerate(tiles):
+                results.append(work((0, (y0, x0))))
+                if self.on_tile:
+                    self.on_tile(i + 1, total)
+        else:
+            with ThreadPoolExecutor(max_workers=n) as pool:
+                results = list(pool.map(work, list(enumerate(tiles))))
         acc = {k: np.zeros((ph, pw, 3), dtype=np.float32) for k in ks}
         wsum = np.zeros((ph, pw, 1), dtype=np.float32)
         for y0, x0, out in results:
@@ -161,7 +183,12 @@ def run_motion(job, progress, nets):
         progress.busy('')
         provider = ', '.join(sess[0].get_providers()) if sess else 'none'
         progress.note(f'{title} loaded on {provider} · {len(sess)} ONNX sessions')
-        engine = ApolloInterpolator(sess) if key == 'apollo' else ChronosInterpolator(sess)
+        current = {'k': 0}
+
+        def on_tile(done, total):
+            progress.busy(f'{title} · frame {current["k"] + 1}/{n_out} · tile {done}/{total}')
+
+        engine = ApolloInterpolator(sess, on_tile) if key == 'apollo' else ChronosInterpolator(sess, on_tile)
 
         plan: list = []
         need: dict = {}
@@ -183,7 +210,8 @@ def run_motion(job, progress, nets):
         cur_idx = None
         cur_map: dict = {}
         try:
-            for idx, t in plan:
+            for k, (idx, t) in enumerate(plan):
+                current['k'] = k
                 if progress.cancelled:
                     raise Cancelled()
                 if t == 0.0:
@@ -194,6 +222,7 @@ def run_motion(job, progress, nets):
                     if idx != cur_idx:
                         store.drop_before(idx - 1 if key == 'apollo' else idx)
                         ts = sorted(need.get(idx, ()))
+                        progress.busy(f'{title} · frame {k + 1}/{n_out}')
                         if key == 'apollo':
                             window = [store.get(idx + d) for d in (-1, 0, 1, 2)]
                             if any(fr is None for fr in window):

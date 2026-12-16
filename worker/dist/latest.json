@@ -1,7 +1,7 @@
 {
- "version": "1.11.0",
- "url": "https://zynk4k.vercel.app/worker/dist/zynk-studio-1.11.0.bin",
- "sha256": "0479c08503d9b6d172cf8104be4f6a044993627c4499267540a487b5ded0b3c7",
- "bytes": 105622,
+ "version": "1.12.0",
+ "url": "https://zynk4k.vercel.app/worker/dist/zynk-studio-1.12.0.bin",
+ "sha256": "b858d8f69cd113e0a799d979b6d9b3c29ee08821c362ec548346339b16748369",
+ "bytes": 108061,
  "sealed": "z2"
 }

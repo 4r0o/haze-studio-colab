@@ -13,7 +13,7 @@ not be edited or deleted for new work (kept only for reference/rollback).
 3. **Sealed artifacts only**: worker bundles are `Z2` ChaCha20-Poly1305 blobs (`worker/dist/zynk-studio-<ver>.bin`)
    pinned by version + SHA-256 in `colab/sealed_notebook.py`; notebooks are sealed with the same key and gate on
    `POST /api/access/redeem`. The key is never in the notebook or bundle.
-4. **Current notebook = worker 1.11.0** (`ZYNK_Upscaler_FINAL.ipynb`, `ZYNK_Upscaler.ipynb`, `HazeUpscaler.ipynb` alias).
+4. **Current notebook = worker 1.12.0** (`ZYNK_Upscaler_FINAL.ipynb`, `ZYNK_Upscaler.ipynb`, `HazeUpscaler.ipynb` alias).
    Only the four decrypted Topaz ONNX models are used: `proteus` (Proteus 4), `iris` (Iris 3), `apollo` (Apollo 8),
    `chronos` (Chronos 2). No Boost/Crisp/Glide/Topaz-engine stack, no new PyTorch model families.
 5. **Large binaries stay on Vercel**: models and `worker/dist/ort/` wheel parts are served from
