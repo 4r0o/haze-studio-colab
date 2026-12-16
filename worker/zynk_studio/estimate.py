@@ -91,20 +91,17 @@ def output_plan(tool: str, settings, info: MediaInfo) -> dict:
         return {'width': w, 'height': h, 'fps': 0.0, 'frames': 1, 'srcFps': 0.0}
     fps, frames = _base(info)
     w, h = info.w, info.h
-    if tool in ('boost', 'crisp'):
+    if tool == 'crisp':
         w, h = output_size(info.w, info.h, settings.size, settings.scale)
-        if tool == 'boost':
-            target = resolve_fps(settings.fps, fps)
-            if target:
-                frames = out_frame_count(frames, fps, target)
-                fps = target
     elif tool == 'proteus':
         w, h = info.w * 2, info.h * 2
-    else:  # motion (Apollo / Chronos)
+    else:  # motion (Apollo / Chronos) and boost (2× + Apollo/Chronos interpolation)
         target = resolve_fps(settings.fps, fps)
         out_fps = min(target or fps, MAX_FPS)
         frames = out_frame_count(frames, fps, out_fps, getattr(settings, 'slowmo', 1))
         fps = out_fps
+        if tool == 'boost':
+            w, h = info.w * 2, info.h * 2
     return {'width': w, 'height': h, 'fps': round(fps, 3), 'frames': frames, 'srcFps': round(float(info.fps or 0), 3)}
 
 
@@ -114,7 +111,25 @@ def estimate_seconds(tool: str, settings, info: MediaInfo, speedup: float | None
     src_fps, frames = _base(info)
     src_mp = info.w * info.h / 1e6
 
-    # --- Boost Best: SeedVR2 restores the whole clip on its own ---
+    # --- Boost: Apollo 8 / Chronos 2 frames at the source size + Proteus 4 / Iris 3 2× on every output frame ---
+    if tool == 'boost':
+        target = resolve_fps(getattr(settings, 'fps', 'keep'), src_fps) if not info.image else None
+        out_fps = min(target or src_fps, MAX_FPS)
+        slowmo = getattr(settings, 'slowmo', 1)
+        out_frames = out_frame_count(frames, src_fps, out_fps, slowmo) if not info.image else 1
+        interpolated = max(0, out_frames - frames)
+        mo_model = getattr(settings, 'motion_model', 'apollo')
+        out_mp = (info.w * 2) * (info.h * 2) / 1e6
+        iw, ih = info.w, info.h
+        cap = proteus_input_cap(getattr(settings, 'speed', 'fast'))
+        if cap and min(iw, ih) > cap:
+            f = cap / min(iw, ih)
+            iw, ih = max(2, round(iw * f) // 2 * 2), max(2, round(ih * f) // 2 * 2)
+        up_work = out_frames * (_proteus_tiles(iw, ih) * _PROTEUS_TILE_S / _ONNX_POOL + out_mp * _ENCODE_S_PER_OUT_MP)
+        mo_work = interpolated * _motion_tiles(mo_model, info.w, info.h) * _MOTION_TILE_S.get(mo_model, 0.15)
+        return max(1, round(up_work + mo_work + _FIXED_S))
+
+    # --- Boost Best: SeedVR2 restores the whole clip on its own (legacy settings; no longer exposed) ---
     if tool == 'boost' and getattr(settings, 'speed', 'fast') == 'best':
         w, h = output_size(info.w, info.h, settings.size, settings.scale, image=info.image)
         work = frames * (w * h / 1e6) * _BEST_SPEED_PER_MP

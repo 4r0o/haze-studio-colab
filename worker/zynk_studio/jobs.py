@@ -131,6 +131,8 @@ def stage_of(step: str) -> str | None:
     s = (step or '').lower()
     if s.startswith('saving'):
         return 'save'
+    if 'boost' in s:
+        return 'boost'
     if 'smooth' in s or 'interpol' in s:
         return 'smooth'
     if s and not s.startswith('reading'):
@@ -141,7 +143,7 @@ def stage_of(step: str) -> str | None:
 # How many passes a tool will run, for the bar. Counted up front from the settings (the file's own size is not known
 # here, so a job that ends up not upscaling simply finishes its bar early). Never below 2.
 def expected_steps(tool: str, settings, image: bool = False) -> int:
-    if tool in ('proteus', 'motion'):
+    if tool in ('proteus', 'motion', 'boost'):
         return 1                                    # one real pass (inference with inline encode); saving is instant
     c = getattr(settings, 'cleanup', None)
     cleaning = bool(c and (getattr(c, 'compression', 0) or getattr(c, 'noise', 0) or getattr(c, 'deblur', 0)))

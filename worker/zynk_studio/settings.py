@@ -145,15 +145,27 @@ class Export(_Strict):
 
 
 class BoostSettings(_Strict):
-    quality: Quality = 'best'
-    speed: Literal['fast', 'best'] = 'fast'
-    size: Size = '4K'
+    """Boost — 2× upscale (Proteus 4 / Iris 3) and frame interpolation (Apollo 8 / Chronos 2) in one job.
+    Frames are synthesized at the source size first, then every output frame is upscaled 2× (and cleaned) with
+    the upscaler's temporal state, so the file comes out both sharper and smoother."""
+    speed: Literal['fast', 'balanced', 'quality'] = 'fast'
+    up_model: Literal['proteus', 'iris'] = 'proteus'
+    preblur: int = Field(0, ge=-100, le=100)
+    noise: int = Field(50, ge=0, le=100)
+    details: int = Field(50, ge=0, le=100)
+    halo: int = Field(50, ge=0, le=100)
+    sharpen: int = Field(50, ge=0, le=100)
+    compression: int = Field(50, ge=0, le=100)
+    motion_model: Literal['apollo', 'chronos'] = 'apollo'
     fps: Fps = '60'
-    style: Style = 'allround'
-    scale: Scale = 4
-    faces: bool = True
-    cleanup: Cleanup = Field(default_factory=lambda: Cleanup(noise=50))
+    slowmo: Literal[1, 2, 4, 8] = 1
     export: Export = Field(default_factory=Export)
+
+    @model_validator(mode='after')
+    def _something_to_do(self):
+        if self.fps == 'keep' and self.slowmo == 1:
+            raise ValueError('Nothing to change: pick a higher frame rate or slow motion.')
+        return self
 
 
 class CrispSettings(_Strict):
@@ -240,8 +252,8 @@ def proteus_input_cap(speed: str) -> int | None:
     return PROTEUS_CAPS.get(str(speed or '').strip().lower(), PROTEUS_CAPS['fast'])
 
 
-TOOL_NAMES = ('proteus', 'motion')
-_MODELS = {'proteus': ProteusSettings, 'motion': MotionSettings}
+TOOL_NAMES = ('proteus', 'motion', 'boost')
+_MODELS = {'proteus': ProteusSettings, 'motion': MotionSettings, 'boost': BoostSettings}
 
 
 def parse_settings(tool: str, raw: dict) -> BaseModel:
