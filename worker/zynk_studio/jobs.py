@@ -116,6 +116,7 @@ class Job:
             'settings': self.settings.model_dump() if hasattr(self.settings, 'model_dump') else {},
             'state': self.state, 'stage': self.stage, 'progress': round(self.progress(), 4), 'etaS': self.eta_s(),
             'step': self.step, 'done': self.done, 'total': self.total, 'elapsedS': elapsed, 'idleS': idle,
+            'colabPath': getattr(self, 'colab_path', '') if self.state == 'done' else '',
             'outName': self.out_name, 'outBytes': out_bytes,
             'outWidth': self.out_width if self.state == 'done' else None, 'outHeight': self.out_height if self.state == 'done' else None,
             'tookS': took if self.state == 'done' else None,

@@ -1,14 +1,17 @@
 """Shared passes: each reads a video, changes every frame, writes the next file."""
 import dataclasses
 import math
+import os
 import queue
 import shutil
+import subprocess
 import threading
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
+from ..formats import safe_base
 from ..gpu import DowngradeNeeded, GpuOutOfMemory, TileState
 from ..jobs import JobError
 from ..encode import asks_for_encode, container_ext, final_encoder
@@ -312,6 +315,31 @@ def finish_encode(ws: Workspace, video: Path, job, info: MediaInfo, progress, ex
     return video
 
 
+def _keep_in_colab(out: Path, job) -> str:
+    """Also save the finished file into Colab's Files panel (/content) and Drive when mounted: the person can always
+    download it from there even if the private tunnel drops during the browser download."""
+    if os.name != 'posix' or not Path('/content').exists():
+        return ''
+    name = f'{safe_base(Path(job.name).stem or "zynk")}_zynk{out.suffix}'
+    paths = [Path('/content/ZYNK_Outputs')]
+    try:
+        drive = Path('/content/drive/MyDrive/ZYNK_Outputs')
+        if drive.parent.exists():
+            paths.append(drive)
+    except Exception:
+        pass
+    saved = []
+    for folder in paths:
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / name
+            shutil.copy2(out, target)
+            saved.append(str(target))
+        except Exception:
+            pass
+    return saved[0] if saved else ''
+
+
 def save_step(ws: Workspace, video: Path, job, progress, export, stretch: float = 1.0) -> Path:
     """Puts the picture and (Keep the original audio) the source's sound in the chosen container.
     `stretch` > 1 slows the sound to match a slow-motion picture (see media.mux)."""
@@ -320,6 +348,18 @@ def save_step(ws: Workspace, video: Path, job, progress, export, stretch: float 
     out = mux(video, job.input, ws.final, export.keep_audio if export else True,
               lambda: progress.note('The sound was converted to AAC because the file type cannot hold the original.'),
               stretch=stretch)
+    # A damaged file is never announced as done: decode it once before finishing the job.
+    try:
+        check = subprocess.run(['ffmpeg', '-v', 'error', '-i', str(out), '-f', 'null', '-'],
+                               capture_output=True, timeout=600)
+        if check.returncode != 0:
+            raise JobError('The saved file failed its decode check. Try again with a smaller size.')
+    except subprocess.TimeoutExpired:
+        raise JobError('The saved file took too long to verify. Try again with a smaller size.') from None
+    colab_path = _keep_in_colab(out, job)
+    if colab_path:
+        progress.note(f'Saved copy in Colab Files: {colab_path}')
+        job.colab_path = colab_path  # surfaced by /api/jobs as colabPath
     progress.tick()
     return out
 

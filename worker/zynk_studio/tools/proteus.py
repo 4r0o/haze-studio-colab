@@ -122,6 +122,8 @@ def run_proteus(job, progress, nets):
         progress.busy(f'Preparing the {title} model…')
         sess = sessions(nets.cache, key, progress)
         progress.busy('')
+        provider = ', '.join(sess[0].get_providers()) if sess else 'none'
+        progress.note(f'{title} loaded on {provider} · {len(sess)} ONNX sessions')
         upscaler = ProteusUpscaler(sess, _params(s))
         final = (info.w * 2, info.h * 2)
         read_size = None
